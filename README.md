@@ -54,10 +54,14 @@ A complete mini-library solution with advanced tracking and automation.
 ### 🔎 Smart Search
 
 * Full-text search
-* AI-powered semantic search
-* Natural language queries like:
+* **Semantic search.** Each book's title, author, genre, description and AI summary is embedded with OpenAI `text-embedding-3-small` and stored on the book. A query is embedded once (and cached), then active books are ranked by cosine similarity with a minimum-score cut-off (`AiService::semanticSearchBookIds`, `App\Support\VectorMath`).
+* Embeddings refresh automatically after a book's text changes, with a hash check so unchanged books are never re-embedded. Run `php artisan books:embed` to backfill existing books.
+* When no embeddings exist yet, AI search falls back to having the model turn the query into author, genre and keyword filters, so queries like:
 
   > “Books like Harry Potter for adults”
+
+  still work.
+* Ranking happens in PHP, which suits a library-sized catalogue; for large catalogues the same embeddings can move to pgvector or MySQL/MariaDB vector columns.
 
 ---
 
