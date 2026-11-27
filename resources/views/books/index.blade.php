@@ -76,7 +76,7 @@
         @if(request('ai_search') && request('search'))
         <div class="mt-3 flex items-center gap-2 text-sm text-purple-600 dark:text-purple-400">
             <i class="fas fa-robot"></i>
-            <span>AI-enhanced search active: interpreting "<strong>{{ request('search') }}</strong>" semantically</span>
+            <span>AI search: results for "<strong>{{ request('search') }}</strong>" are ranked by meaning (embedding similarity), not just keywords</span>
         </div>
         @endif
     </div>

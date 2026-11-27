@@ -20,11 +20,18 @@ class BookController extends Controller
         $query = Book::with('addedBy')->active();
 
         // Search
+        $semanticOrder = [];
         if ($search = $request->get('search')) {
             if ($request->get('ai_search')) {
-                // AI-enhanced search
-                $interpreted = $this->ai->interpretSearchQuery($search);
-                $query = $this->applyAiSearch($query, $interpreted, $search);
+                // AI search: rank by embedding similarity when book embeddings exist,
+                // otherwise let the model turn the query into author/genre/keyword filters.
+                $semanticOrder = $this->ai->semanticSearchBookIds($search);
+                if ($semanticOrder !== []) {
+                    $query->whereIn('id', $semanticOrder);
+                } else {
+                    $interpreted = $this->ai->interpretSearchQuery($search);
+                    $query = $this->applyAiSearch($query, $interpreted, $search);
+                }
             } else {
                 $query->search($search);
             }
@@ -38,9 +45,13 @@ class BookController extends Controller
             $query->available();
         }
 
-        // Sort
-        $sort = $request->get('sort', 'title');
-        match ($sort) {
+        // Sort: semantic results keep their relevance order unless a sort is chosen.
+        $sort = $request->get('sort', $semanticOrder !== [] ? 'relevance' : 'title');
+        if ($sort === 'relevance' && $semanticOrder !== []) {
+            $cases = collect($semanticOrder)->values()
+                ->map(fn ($id, $rank) => 'WHEN '.(int) $id.' THEN '.$rank)->implode(' ');
+            $query->orderByRaw("CASE id {$cases} END");
+        } else match ($sort) {
             'newest' => $query->latest(),
             'popular' => $query->orderByDesc('times_borrowed'),
             'rating' => $query->orderByDesc('average_rating'),

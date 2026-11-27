@@ -12,6 +12,20 @@ class Book extends Model
 {
     use SoftDeletes;
 
+    /**
+     * Refresh the semantic-search embedding after the response is sent whenever
+     * the embedded text changes. AiService::embedBook() saves quietly, so this
+     * does not loop, and it skips the API call when nothing relevant changed.
+     */
+    protected static function booted(): void
+    {
+        static::saved(function (Book $book) {
+            if ($book->wasRecentlyCreated || $book->wasChanged(['title', 'author', 'genre', 'description', 'ai_summary'])) {
+                dispatch(fn () => app(\App\Services\AiService::class)->embedBook($book->fresh() ?? $book))->afterResponse();
+            }
+        });
+    }
+
     protected $fillable = [
         'title', 'author', 'isbn', 'genre', 'description', 'ai_summary',
         'ai_tags', 'publisher', 'publication_year', 'total_pages', 'language',
@@ -19,8 +33,12 @@ class Book extends Model
         'average_rating', 'times_borrowed', 'status', 'added_by',
     ];
 
+    protected $hidden = ['embedding', 'embedding_hash'];
+
     protected $casts = [
         'ai_tags' => 'array',
+        'embedding' => 'array',
+        'embedded_at' => 'datetime',
         'available_copies' => 'integer',
         'total_copies' => 'integer',
         'average_rating' => 'float',

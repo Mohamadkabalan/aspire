@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Book;
 use App\Models\MediaItem;
 use App\Models\User;
+use App\Support\VectorMath;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -18,7 +19,12 @@ class AiService
 
     public function __construct()
     {
-        $this->apiKey = config('openai.api_key');
+        $this->apiKey = (string) config('openai.api_key', '');
+    }
+
+    public function isConfigured(): bool
+    {
+        return $this->apiKey !== '';
     }
 
     // ─── Book Features ────────────────────────────────────────────────────────
@@ -151,43 +157,101 @@ class AiService
     }
 
     /**
-     * Semantic search for books using embeddings
+     * The text a book is embedded from. Kept in one place so stored embeddings and
+     * their change-detection hash always agree.
+     */
+    public function embeddingText(Book $book): string
+    {
+        return trim(implode("\n", array_filter([
+            $book->title,
+            $book->author ? "by {$book->author}" : null,
+            $book->genre ? "Genre: {$book->genre}" : null,
+            $book->description,
+            $book->ai_summary,
+        ])));
+    }
+
+    /**
+     * Compute and store a book's embedding. Skips the API call when the embedded text
+     * and model are unchanged, unless $force is true. Returns true when a new
+     * embedding was stored.
+     */
+    public function embedBook(Book $book, bool $force = false): bool
+    {
+        if (! $this->isConfigured()) {
+            return false;
+        }
+
+        $text = $this->embeddingText($book);
+        if ($text === '') {
+            return false;
+        }
+
+        $hash = sha1($this->embeddingModel.'|'.$text);
+        if (! $force && $book->embedding_hash === $hash && ! empty($book->embedding)) {
+            return false;
+        }
+
+        $vector = $this->getEmbedding($text);
+        if ($vector === []) {
+            return false;
+        }
+
+        $book->forceFill([
+            'embedding' => $vector,
+            'embedding_hash' => $hash,
+            'embedded_at' => now(),
+        ])->saveQuietly();
+
+        return true;
+    }
+
+    /**
+     * Semantic search: embed the query and rank active books by cosine similarity
+     * to their stored embeddings. Returns book IDs, best match first. Returns an
+     * empty array when the API is not configured, the query cannot be embedded, or
+     * no book has an embedding yet, so callers can fall back to keyword search.
+     *
+     * @return array<int, int>
+     */
+    public function semanticSearchBookIds(string $query, int $limit = 50, float $minScore = 0.25): array
+    {
+        if (! $this->isConfigured() || trim($query) === '') {
+            return [];
+        }
+
+        $queryEmbedding = Cache::remember(
+            'ai_query_embedding_'.sha1($this->embeddingModel.'|'.$query),
+            now()->addDay(),
+            fn () => $this->getEmbedding($query),
+        );
+        if ($queryEmbedding === []) {
+            return [];
+        }
+
+        $candidates = Book::active()
+            ->whereNotNull('embedding')
+            ->get(['id', 'embedding'])
+            ->mapWithKeys(fn (Book $book) => [$book->id => $book->embedding ?? []])
+            ->all();
+
+        return array_keys(VectorMath::rank($queryEmbedding, $candidates, $limit, $minScore));
+    }
+
+    /**
+     * Semantic search returning book rows; falls back to keyword search when
+     * semantic ranking is unavailable.
      */
     public function semanticSearchBooks(string $query, int $limit = 10): array
     {
-        try {
-            // Get embedding for the query
-            $queryEmbedding = $this->getEmbedding($query);
-
-            if (empty($queryEmbedding)) {
-                // Fallback to regular search
-                return Book::active()->search($query)->limit($limit)->get()->toArray();
-            }
-
-            // Get all books and compute cosine similarity
-            // In production, use MySQL vector search or pgvector
-            $books = Book::active()->select(['id', 'title', 'author', 'genre', 'description', 'ai_summary'])->get();
-
-            $scored = [];
-            foreach ($books as $book) {
-                $text = implode(' ', array_filter([
-                    $book->title, $book->author, $book->genre,
-                    $book->description, $book->ai_summary
-                ]));
-
-                // Use keyword matching as fallback since we don't store embeddings
-                $score = similar_text(strtolower($query), strtolower($text));
-                $scored[] = ['book' => $book, 'score' => $score];
-            }
-
-            usort($scored, fn($a, $b) => $b['score'] <=> $a['score']);
-
-            return array_slice(array_map(fn($s) => $s['book']->toArray(), $scored), 0, $limit);
-
-        } catch (\Exception $e) {
-            Log::error('Semantic search error: ' . $e->getMessage());
+        $ids = $this->semanticSearchBookIds($query, $limit);
+        if ($ids === []) {
             return Book::active()->search($query)->limit($limit)->get()->toArray();
         }
+
+        $books = Book::whereIn('id', $ids)->get()->keyBy('id');
+
+        return array_values(array_filter(array_map(fn ($id) => $books->get($id)?->toArray(), $ids)));
     }
 
     /**
@@ -376,6 +440,10 @@ class AiService
      */
     public function getEmbedding(string $text): array
     {
+        if (! $this->isConfigured()) {
+            return [];
+        }
+
         try {
             $response = Http::withToken($this->apiKey)
                 ->timeout(15)
